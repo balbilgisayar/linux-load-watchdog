@@ -1,0 +1,3 @@
+external-sources=true
+# Settings and results are shared between sourced files as globals.
+disable=SC2034

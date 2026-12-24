@@ -1,0 +1,9 @@
+[Unit]
+Description=Run linux-load-watchdog every minute
+
+[Timer]
+OnCalendar=*:0/1
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

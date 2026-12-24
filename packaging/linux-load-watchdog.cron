@@ -1,0 +1,4 @@
+# Installed by linux-load-watchdog. Output goes to syslog.
+SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+* * * * * root @BINDIR@/linux-load-watchdog --config /etc/linux-load-watchdog/config.env 2>&1 | logger -t linux-load-watchdog

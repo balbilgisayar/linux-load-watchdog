@@ -1,0 +1,16 @@
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+config.env
+
+# Runtime and test artefacts
+*.log
+__pycache__/
+
+# Editors and OS
+*.swp
+*~
+.idea/
+.vscode/
+.DS_Store

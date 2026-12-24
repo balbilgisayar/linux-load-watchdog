@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+#
+# linux-load-watchdog - tiered load-average alerting for Linux servers.
+# https://github.com/balbilgisayar/linux-load-watchdog
+# SPDX-License-Identifier: MIT
+
+set -uo pipefail
+umask 077
+export LC_ALL=C
+
+readonly VERSION="1.0.0"
+readonly PROG="linux-load-watchdog"
+
+ROOT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)" || exit 1
+readonly ROOT_DIR
+
+# shellcheck source=lib/common.sh
+source "$ROOT_DIR/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "$ROOT_DIR/lib/config.sh"
+# shellcheck source=lib/metrics.sh
+source "$ROOT_DIR/lib/metrics.sh"
+# shellcheck source=lib/state.sh
+source "$ROOT_DIR/lib/state.sh"
+# shellcheck source=lib/http.sh
+source "$ROOT_DIR/lib/http.sh"
+# shellcheck source=lib/email.sh
+source "$ROOT_DIR/lib/email.sh"
+# shellcheck source=lib/notify.sh
+source "$ROOT_DIR/lib/notify.sh"
+
+usage() {
+  cat <<USAGE
+$PROG $VERSION - tiered load-average alerting for Linux servers
+
+Usage: $PROG [options]
+
+With no mode option, performs one check, sends any alert that is due and exits.
+Run it every minute from the bundled systemd timer or cron entry.
+
+Modes:
+  --status            Show current metrics, channels and alert state; send nothing
+  --test-alert[=CH]   Send a test message now; CH is all (default), email or sms
+  --help              Show this help
+  --version           Show the version
+
+Options:
+  --config FILE       Read settings from FILE
+  --dry-run           Print what would be sent; send nothing, write no state
+  --verbose           Also log checks that need no action
+
+Exit status:
+  0  success      1  runtime or delivery failure      2  usage or configuration error
+USAGE
+}
+
+# Decide which notifications are due and send them.
+run_check() {
+  local now rc=0 previous before
+  now="$(now_epoch)"
+
+  if ! is_true "$DRY_RUN"; then
+    state_lock || rc=$?
+    if ((rc == 2)); then
+      log warn "another check is still running; skipping this one"
+      return 0
+    fi
+    ((rc == 0)) || return 1
+  fi
+  state_load || return 1
+  before="$(state_serialize)"
+  previous="$S_LEVEL"
+
+  if [[ "$LEVEL" != ok ]]; then
+    if [[ "$previous" == ok ]]; then
+      S_SINCE="$now"
+      S_PEAK="$LOAD_VALUE"
+    elif (($(to_centi "$LOAD_VALUE") > $(to_centi "$S_PEAK"))); then
+      S_PEAK="$LOAD_VALUE"
+    fi
+  elif [[ "$previous" != ok ]]; then
+    S_ENDED="$now"
+  fi
+  S_LEVEL="$LEVEL"
+  [[ "$previous" == "$LEVEL" ]] ||
+    log info "level changed: $previous -> $LEVEL (load $LOAD_WINDOW=$LOAD_VALUE)"
+
+  # Persist before sending: without working state there is no cooldown, and
+  # every subsequent run would send again.
+  if ! is_true "$DRY_RUN" && [[ "$LEVEL" != ok || "$(state_serialize)" != "$before" ]]; then
+    state_save || return 1
+  fi
+
+  if [[ "$LEVEL" == ok ]]; then
+    notify_recovery "$now" || rc=1
+  else
+    notify_alert "$now" || rc=1
+  fi
+
+  if [[ "$EMAIL_STATUS" == invalid || "$SMS_STATUS" == invalid ]]; then
+    rc=2
+  fi
+  return "$rc"
+}
+
+show_status() {
+  local state_note=""
+  printf '%s %s\n\n' "$PROG" "$VERSION"
+  printf 'Config:      %s\n' "${CONFIG_FILE:-none (environment and defaults)}"
+  printf 'Level:       %s\n' "${LEVEL^^}"
+  printf 'Thresholds:  warning >= %s, critical >= %s (window: %s)\n' \
+    "$WARNING_LOAD" "$CRITICAL_LOAD" "$LOAD_WINDOW"
+  printf 'Cooldown:    warning %sm, critical %sm\n' \
+    "$WARNING_COOLDOWN_MINUTES" "$CRITICAL_COOLDOWN_MINUTES"
+  printf 'Email:       %s (%s)\n' "$EMAIL_CHANNEL" "$EMAIL_STATUS"
+  printf 'SMS:         %s (%s)\n' "$SMS_PROVIDER" "$SMS_STATUS"
+
+  state_load || state_note=" (unavailable; try running as root)"
+  printf '\nRecorded state%s\n' "$state_note"
+  printf '  Level:               %s\n' "$S_LEVEL"
+  if [[ "$S_LEVEL" != ok ]]; then
+    printf '  Incident since:      %s (peak load %s)\n' "$(format_time "$S_SINCE")" "$S_PEAK"
+  fi
+  printf '  Last warning email:  %s\n' "$(format_time "$S_EMAIL_WARNING_AT")"
+  printf '  Last critical email: %s\n' "$(format_time "$S_EMAIL_CRITICAL_AT")"
+  printf '  Last critical SMS:   %s\n' "$(format_time "$S_SMS_AT")"
+  printf '\n%s\n' "$SNAPSHOT"
+}
+
+main() {
+  local mode=check config="" test_channel=all
+  DRY_RUN=false
+  VERBOSE=false
+
+  while (($#)); do
+    case "$1" in
+      --status | --test-alert | --test-alert=*)
+        [[ "$mode" == check ]] || die 2 "only one of --status and --test-alert may be given"
+        if [[ "$1" == --status ]]; then
+          mode=status
+        else
+          mode="test"
+          [[ "$1" != *=* ]] || test_channel="${1#*=}"
+          [[ "$test_channel" =~ ^(all|email|sms)$ ]] ||
+            die 2 "invalid --test-alert channel '$test_channel' (use all, email or sms)"
+        fi
+        ;;
+      --dry-run) DRY_RUN=true ;;
+      --verbose) VERBOSE=true ;;
+      --config)
+        [[ -n "${2:-}" ]] || die 2 "--config needs a file"
+        config="$2"
+        shift
+        ;;
+      --config=*)
+        config="${1#*=}"
+        [[ -n "$config" ]] || die 2 "--config needs a file"
+        ;;
+      --help | -h) usage; exit 0 ;;
+      --version) printf '%s %s\n' "$PROG" "$VERSION"; exit 0 ;;
+      *) die 2 "unknown option '$1' (see --help)" ;;
+    esac
+    shift
+  done
+
+  config_load "$config" || exit 2
+  config_validate || exit 2
+  channels_init
+  metrics_read_load || exit 1
+
+  # The snapshot spawns ps and df, so skip it on the common "all quiet" path.
+  if [[ "$mode" != check || "$LEVEL" != ok || "$DRY_RUN" == true ]]; then
+    metrics_snapshot
+  fi
+
+  case "$mode" in
+    status) show_status ;;
+    test) notify_test "$test_channel" ;;
+    check)
+      if is_true "$DRY_RUN"; then
+        printf '[dry-run] level=%s load=%s window=%s\n' "$LEVEL" "$LOAD_VALUE" "$LOAD_WINDOW"
+      fi
+      run_check
+      ;;
+  esac
+}
+
+main "$@"

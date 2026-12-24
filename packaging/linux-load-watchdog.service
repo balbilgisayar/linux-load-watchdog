@@ -1,0 +1,21 @@
+[Unit]
+Description=Check system load and send tiered alerts
+Documentation=https://github.com/balbilgisayar/linux-load-watchdog
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=@BINDIR@/linux-load-watchdog --config /etc/linux-load-watchdog/config.env
+StateDirectory=linux-load-watchdog
+StateDirectoryMode=0700
+TimeoutStartSec=5min
+
+# NoNewPrivileges and ProtectSystem=strict are left out on purpose: they break
+# local MTAs that rely on a setgid helper or write to /var/spool.
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
